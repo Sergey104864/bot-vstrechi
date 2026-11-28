@@ -1,4 +1,4 @@
-"""Простая база заявок на SQLite (нужна для команды /admin)."""
+"""База заявок и посетителей (SQLite)."""
 
 from __future__ import annotations
 
@@ -33,11 +33,27 @@ def init_db() -> None:
                 comment TEXT DEFAULT '',
                 kind TEXT DEFAULT 'slot',
                 status TEXT DEFAULT 'new',
+                reminded INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                source TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                visits INTEGER DEFAULT 1
+            );
+
             CREATE INDEX IF NOT EXISTS idx_req_day ON requests (day);
             """
         )
+        # миграция для старых баз: колонка reminded могла отсутствовать
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(requests)")]
+        if "reminded" not in columns:
+            conn.execute("ALTER TABLE requests ADD COLUMN reminded INTEGER DEFAULT 0")
         conn.commit()
 
 
@@ -95,3 +111,53 @@ def stats() -> tuple[int, int]:
 
 def today_iso() -> str:
     return date.today().isoformat()
+
+
+# ---------- посетители ----------
+def touch_user(user_id: int, username: str, full_name: str, source: str) -> bool:
+    """Отмечает заход. Возвращает True, если человек пришёл впервые."""
+    now = datetime.now().isoformat(timespec="seconds")
+    with connect() as conn:
+        row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO users (user_id, username, full_name, source, first_seen, last_seen, visits) "
+                "VALUES (?, ?, ?, ?, ?, ?, 1)",
+                (user_id, username, full_name, source, now, now),
+            )
+            conn.commit()
+            return True
+
+        conn.execute(
+            "UPDATE users SET last_seen = ?, visits = visits + 1, username = ?, full_name = ? "
+            "WHERE user_id = ?",
+            (now, username, full_name, user_id),
+        )
+        conn.commit()
+        return False
+
+
+def visitors_stats() -> tuple[int, int]:
+    """(сколько всего людей, сколько из них записались)"""
+    with connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        booked = conn.execute(
+            "SELECT COUNT(DISTINCT user_id) FROM requests WHERE kind = 'slot'"
+        ).fetchone()[0]
+    return int(total), int(booked)
+
+
+# ---------- напоминания ----------
+def due_reminders(day: str) -> list[sqlite3.Row]:
+    """Заявки на указанный день, по которым ещё не напоминали."""
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM requests WHERE kind = 'slot' AND day = ? AND reminded = 0",
+            (day,),
+        ).fetchall()
+
+
+def mark_reminded(request_id: int) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE requests SET reminded = 1 WHERE id = ?", (request_id,))
+        conn.commit()
