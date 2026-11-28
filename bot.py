@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
@@ -38,6 +40,7 @@ BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID") or "0")
 SHEETS_URL = (os.getenv("SHEETS_URL") or "").strip()
 SHEETS_TOKEN = (os.getenv("SHEETS_TOKEN") or "").strip()
+TZ = os.getenv("TZ", "Europe/Moscow")
 
 bot: Bot | None = None
 dp = Dispatcher()
@@ -128,7 +131,20 @@ def skip_kb() -> InlineKeyboardMarkup:
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext) -> None:
     await state.clear()
+
+    user = message.from_user
+    source = "прямая ссылка"
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        source = parts[1].strip()[:40]
+
+    is_new = db.touch_user(user.id, user.username or "", user.full_name or "", source)
+
     await message.answer(data.HELLO, reply_markup=main_kb())
+
+    if is_new:
+        await _notify_new_user(user, source)
+    await _push_visit(user, source, is_new)
 
 
 @dp.message(Command("help"))
@@ -393,6 +409,45 @@ async def cb_confirm(callback: types.CallbackQuery, state: FSMContext) -> None:
 
 
 # ---------- уведомления ----------
+async def _notify_new_user(user: types.User, source: str) -> None:
+    """Сообщает организатору о первом заходе человека в бота."""
+    if not ADMIN_ID or bot is None:
+        return
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            "Новый человек в боте\n\n"
+            f"{user.full_name}\n"
+            f"@{user.username or 'нет'} · id {user.id}\n"
+            f"Источник: {source}\n\n"
+            "Пока ничего не записал — можно написать лично.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Не удалось уведомить о новом человеке: %s", exc)
+
+
+async def _push_visit(user: types.User, source: str, is_new: bool) -> None:
+    """Отправляет отметку о заходе в лист «Заходы»."""
+    if not (SHEETS_URL and SHEETS_TOKEN):
+        return
+    payload = {
+        "token": SHEETS_TOKEN,
+        "kind": "visit",
+        "user_id": user.id,
+        "username": user.username or "",
+        "name": user.full_name or "",
+        "source": source,
+        "visit": "первый" if is_new else "повторный",
+        "created": datetime.now(ZoneInfo(TZ)).strftime("%d.%m.%Y %H:%M"),
+    }
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=12)) as session:
+            async with session.post(SHEETS_URL, json=payload) as resp:
+                await resp.text()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Заходы не записались: %s", exc)
+
+
 async def _notify_admin(request_id: int) -> None:
     if not ADMIN_ID or bot is None:
         return
@@ -461,8 +516,13 @@ async def cmd_admin(message: types.Message) -> None:
     today = db.today_iso()
     rows = db.recent(10)
     total, amount = db.stats()
+    people, booked = db.visitors_stats()
 
-    lines = [f"Всего заявок: {total} · сумма {amount} ₽", ""]
+    lines = [
+        f"Всего заявок: {total} · сумма {amount} ₽",
+        f"Заходили в бота: {people} · записались: {booked}",
+        "",
+    ]
     if rows:
         lines.append("Последние:")
         for r in rows:
@@ -474,6 +534,33 @@ async def cmd_admin(message: types.Message) -> None:
         lines.append("Заявок пока нет.")
 
     await message.answer("\n".join(lines))
+
+
+# ---------- напоминания ----------
+async def reminder_loop() -> None:
+    """Раз в 10 минут проверяет, кому напомнить о завтрашней встрече."""
+    tz = ZoneInfo(TZ)
+    while True:
+        try:
+            now = datetime.now(tz)
+            tomorrow = (now.date() + timedelta(days=1)).isoformat()
+            if 9 <= now.hour <= 21:
+                for row in db.due_reminders(tomorrow):
+                    if bot is None:
+                        break
+                    try:
+                        await bot.send_message(
+                            row["user_id"],
+                            f"Напоминаю: завтра в {row['time']} — {row['program']}, "
+                            f"{row['metro']}.\n\n"
+                            "Если планы изменились, напишите мне — освобожу место для другой.",
+                        )
+                        db.mark_reminded(row["id"])
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("Напоминание не ушло (%s): %s", row["user_id"], exc)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Ошибка напоминаний: %s", exc)
+        await asyncio.sleep(600)
 
 
 # ---------- запуск ----------
@@ -515,6 +602,7 @@ async def main() -> None:
 
     log.info("Бот %s запущен", data.BOT_NAME)
     asyncio.create_task(web_server())
+    asyncio.create_task(reminder_loop())
 
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
