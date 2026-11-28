@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, types
@@ -41,6 +42,9 @@ ADMIN_ID = int(os.getenv("ADMIN_ID") or "0")
 SHEETS_URL = (os.getenv("SHEETS_URL") or "").strip()
 SHEETS_TOKEN = (os.getenv("SHEETS_TOKEN") or "").strip()
 TZ = os.getenv("TZ", "Europe/Moscow")
+PUBLIC_URL = (os.getenv("PUBLIC_URL") or "https://bot-vstrechi.onrender.com").rstrip("/")
+
+IMG_DIR = Path(__file__).resolve().parent / "img"
 
 bot: Bot | None = None
 dp = Dispatcher()
@@ -52,11 +56,31 @@ class Form(StatesGroup):
     comment = State()
 
 
+# ---------- показ экранов ----------
+async def show(callback: types.CallbackQuery, text: str | None = None, kb=None, photo: str | None = None) -> None:
+    """Заменяет текущее сообщение новым экраном (старое удаляется)."""
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    if callback.message is not None:
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+
+    if photo:
+        try:
+            await callback.bot.send_photo(chat_id, photo=photo, caption=text, reply_markup=kb)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Фото не отправилось: %s", exc)
+
+    await callback.bot.send_message(chat_id, text or "", reply_markup=kb)
+
+
 # ---------- клавиатуры ----------
 def main_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Программы", callback_data="progs")],
-        [InlineKeyboardButton(text="Расписание", callback_data="schedule")],
+        [InlineKeyboardButton(text="Даты и расписание", callback_data="schedule")],
         [InlineKeyboardButton(text="Оставить заявку", callback_data="want")],
         [InlineKeyboardButton(text="Связаться", callback_data="contact")],
     ])
@@ -74,12 +98,11 @@ def programs_kb() -> InlineKeyboardMarkup:
 def program_kb(slug: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Выбрать дату", callback_data=f"m:{slug}")],
-        [InlineKeyboardButton(text="Назад", callback_data="progs")],
+        [InlineKeyboardButton(text="К программам", callback_data="progs")],
     ])
 
 
 def metros_kb(slug: str) -> InlineKeyboardMarkup:
-    numbers = {0: "1", 1: "2", 2: "3", 3: "4"}
     rows = [
         [InlineKeyboardButton(text=metro, callback_data=f"ms:{slug}:{i}")]
         for i, metro in enumerate(data.metros_for(slug))
@@ -89,28 +112,56 @@ def metros_kb(slug: str) -> InlineKeyboardMarkup:
 
 
 def dates_kb(slug: str, metro: str) -> InlineKeyboardMarkup:
-    rows = []
-    for s in data.slots_for_metro(slug, metro):
-        label = f"{data.human_date(s['date'])} · {s['time']} · {s['metro']}"
-        rows.append([InlineKeyboardButton(text=label, callback_data=f"ds:{s['id']}")])
-    rows.append([InlineKeyboardButton(text="Другое метро", callback_data=f"m:{slug}")])
+    rows = [
+        [InlineKeyboardButton(
+            text=f"{data.human_date(s['date'])} · {s['time']}",
+            callback_data=f"ds:{s['id']}",
+        )]
+        for s in data.slots_for_metro(slug, metro)
+    ]
+    # если у программы только одно метро — возвращаем к программе
+    if len(data.metros_for(slug)) > 1:
+        rows.append([InlineKeyboardButton(text="Другое метро", callback_data=f"m:{slug}")])
+    else:
+        rows.append([InlineKeyboardButton(text="Назад", callback_data=f"p:{slug}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def schedule_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for slug, p in data.PROGRAMS.items():
-        for s in data.slots_for(slug):
-            label = f"{p['title']}: {data.human_date(s['date'])}, {s['time']}, {s['metro']}"
-            rows.append([InlineKeyboardButton(text=label, callback_data=f"ds:{s['id']}")])
+def schedule_dates_kb() -> InlineKeyboardMarkup:
+    seen: list[str] = []
+    for slot in sorted(data.SLOTS, key=lambda s: (s["date"], s["time"])):
+        if slot["date"] not in seen:
+            seen.append(slot["date"])
+
+    rows = [
+        [InlineKeyboardButton(
+            text=f"{data.human_date(day)}",
+            callback_data=f"sd:{day}",
+        )]
+        for day in seen
+    ]
     rows.append([InlineKeyboardButton(text="В меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_day_kb(day: str) -> InlineKeyboardMarkup:
+    slots = [s for s in data.SLOTS if s["date"] == day]
+    slots.sort(key=lambda s: s["time"])
+    rows = [
+        [InlineKeyboardButton(
+            text=f"{s['time']} · {data.PROGRAMS[s['program']]['title']}",
+            callback_data=f"ds:{s['id']}",
+        )]
+        for s in slots
+    ]
+    rows.append([InlineKeyboardButton(text="К датам", callback_data="schedule")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Подтвердить", callback_data="cf")],
-        [InlineKeyboardButton(text="Отмена", callback_data="menu")],
+        [InlineKeyboardButton(text="В меню", callback_data="menu")],
     ])
 
 
@@ -124,6 +175,7 @@ def phone_kb() -> ReplyKeyboardMarkup:
 def skip_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Пропустить", callback_data="skip_comment")],
+        [InlineKeyboardButton(text="В меню", callback_data="menu")],
     ])
 
 
@@ -155,27 +207,27 @@ async def cmd_help(message: types.Message) -> None:
 @dp.callback_query(F.data == "menu")
 async def cb_menu(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await callback.message.edit_text(data.HELLO, reply_markup=main_kb())
+    await show(callback, data.HELLO, main_kb())
     await callback.answer()
 
 
 @dp.callback_query(F.data == "contact")
-async def cb_contact(callback: types.CallbackQuery) -> None:
-    await callback.message.answer(data.CONTACT_TEXT)
+async def cb_contact(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await show(callback, data.CONTACT_TEXT, main_kb())
     await callback.answer()
 
 
 @dp.callback_query(F.data == "progs")
-async def cb_progs(callback: types.CallbackQuery) -> None:
-    await callback.message.edit_text(
-        "Выберите программу — расскажу подробности, даты и метро:",
-        reply_markup=programs_kb(),
-    )
+async def cb_progs(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await show(callback, "Выберите программу:\nрасскажу подробности, даты и метро.", programs_kb())
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("p:"))
-async def cb_program(callback: types.CallbackQuery) -> None:
+async def cb_program(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     slug = callback.data.split(":", 1)[1]
     program = data.PROGRAMS.get(slug)
     if program is None:
@@ -188,43 +240,63 @@ async def cb_program(callback: types.CallbackQuery) -> None:
         f"{program['terms']}\n"
         f"{program['price_text']}"
     )
-    await callback.message.edit_text(text, reply_markup=program_kb(slug))
+    photo = f"{PUBLIC_URL}/img/{slug}.png" if (IMG_DIR / f"{slug}.png").exists() else None
+    await show(callback, text, program_kb(slug), photo=photo)
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("m:"))
-async def cb_metros(callback: types.CallbackQuery) -> None:
+async def cb_metros(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     slug = callback.data.split(":", 1)[1]
     if slug not in data.PROGRAMS:
         await callback.answer("Программа не найдена", show_alert=True)
         return
-    await callback.message.edit_text(
-        "Выберите метро — покажу даты рядом:",
-        reply_markup=metros_kb(slug),
-    )
+
+    metros = data.metros_for(slug)
+    if len(metros) == 1:
+        await show(
+            callback,
+            f"{data.PROGRAMS[slug]['title']}\n{metros[0]}\n\nВыберите дату:",
+            dates_kb(slug, metros[0]),
+        )
+    else:
+        await show(callback, "Выберите метро — покажу даты рядом:", metros_kb(slug))
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("ms:"))
-async def cb_dates(callback: types.CallbackQuery) -> None:
+async def cb_dates(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     _, slug, index = callback.data.split(":")
     metros = data.metros_for(slug)
     if int(index) >= len(metros):
         await callback.answer("Метро не найдено", show_alert=True)
         return
+
     metro = metros[int(index)]
-    await callback.message.edit_text(
+    await show(
+        callback,
         f"{data.PROGRAMS[slug]['title']}\n{metro}\n\nВыберите дату:",
-        reply_markup=dates_kb(slug, metro),
+        dates_kb(slug, metro),
     )
     await callback.answer()
 
 
 @dp.callback_query(F.data == "schedule")
-async def cb_schedule(callback: types.CallbackQuery) -> None:
-    await callback.message.edit_text(
-        "Все даты на декабрь — нажмите на удобную:",
-        reply_markup=schedule_kb(),
+async def cb_schedule(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await show(callback, "Выберите день — покажу, что в этот день:", schedule_dates_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("sd:"))
+async def cb_schedule_day(callback: types.CallbackQuery, state: FSMContext) -> None:
+    day = callback.data.split(":", 1)[1]
+    await show(
+        callback,
+        f"{data.human_date(day)}\n\nЧто в этот день:",
+        schedule_day_kb(day),
     )
     await callback.answer()
 
@@ -249,7 +321,8 @@ async def cb_slot(callback: types.CallbackQuery, state: FSMContext) -> None:
     program = data.PROGRAMS[slot["program"]]
     await callback.message.answer(
         f"{program['title']}\n{data.human_date(slot['date'])}, {slot['time']}, {slot['metro']}\n\n"
-        "Как вас зовут?",
+        "Как тебя зовут?",
+        reply_markup=main_kb(),
     )
     await callback.answer()
 
@@ -259,8 +332,10 @@ async def cb_want(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await state.update_data(kind="free")
     await state.set_state(Form.name)
-    await callback.message.answer(
-        "Хорошо. Напишите, как вас зовут — и я свяжусь с вами по поводу встреч.",
+    await show(
+        callback,
+        "Хорошо. Напиши, как тебя зовут — и я свяжусь с тобой по поводу встреч.",
+        main_kb(),
     )
     await callback.answer()
 
@@ -269,13 +344,13 @@ async def cb_want(callback: types.CallbackQuery, state: FSMContext) -> None:
 async def step_name(message: types.Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if len(name) < 2:
-        await message.answer("Напишите, пожалуйста, имя — хотя бы две буквы.")
+        await message.answer("Напиши, пожалуйста, имя — хотя бы две буквы.", reply_markup=main_kb())
         return
 
     await state.update_data(name=name[:60])
     await state.set_state(Form.phone)
     await message.answer(
-        "Оставьте телефон — по нему свяжусь, если что-то изменится.",
+        "Оставь телефон — напишу, если что-то изменится.",
         reply_markup=phone_kb(),
     )
 
@@ -294,18 +369,21 @@ async def step_phone(message: types.Message, state: FSMContext) -> None:
 async def _take_phone(message: types.Message, state: FSMContext, raw: str) -> None:
     digits = "".join(ch for ch in raw if ch.isdigit())
     if len(digits) < 10:
-        await message.answer("Номер неполный. Напишите в формате +7 999 123-45-67.")
+        await message.answer(
+            "Номер неполный. Напиши в формате +7 999 123-45-67.",
+            reply_markup=phone_kb(),
+        )
         return
 
     phone = ("+" + digits) if raw.strip().startswith("+") else digits
     await state.update_data(phone=phone)
-    await message.answer("Записал.", reply_markup=ReplyKeyboardRemove())
+    await message.answer("Записала.", reply_markup=ReplyKeyboardRemove())
 
     info = await state.get_data()
     if info.get("kind") == "free":
         await state.set_state(Form.comment)
         await message.answer(
-            "Если хотите, добавьте пару слов: какая встреча интересна или что важно учесть.",
+            "Если хочешь, добавь пару слов: какая встреча интересна или что важно учесть.",
             reply_markup=skip_kb(),
         )
         return
@@ -314,7 +392,7 @@ async def _take_phone(message: types.Message, state: FSMContext, raw: str) -> No
     program = data.PROGRAMS[slot["program"]]
     await state.set_state(None)
     await message.answer(
-        "Проверьте заявку:\n\n"
+        "Проверь заявку:\n\n"
         f"{program['title']}\n"
         f"{data.human_date(slot['date'])}, {slot['time']}\n"
         f"{slot['metro']}\n"
@@ -334,7 +412,6 @@ async def step_comment(message: types.Message, state: FSMContext) -> None:
 @dp.callback_query(F.data == "skip_comment")
 async def cb_skip_comment(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.update_data(comment="")
-    await callback.message.edit_text("Спасибо!")
     await _save_free(callback.message, state, from_callback=True)
     await callback.answer()
 
@@ -342,30 +419,24 @@ async def cb_skip_comment(callback: types.CallbackQuery, state: FSMContext) -> N
 async def _save_free(message: types.Message, state: FSMContext, from_callback: bool = False) -> None:
     info = await state.get_data()
     await state.clear()
+    chat_id = message.chat.id
     request_id = db.add_request(
-        user_id=message.chat.id,
+        user_id=chat_id,
         username="",
         name=info.get("name", ""),
         phone=info.get("phone", ""),
-        program="",
-        metro="",
-        day="",
-        time="",
-        price=0,
+        program="", metro="", day="", time="", price=0,
         comment=info.get("comment", ""),
         kind="free",
     )
     await _notify_admin(request_id)
     await _push_sheet(request_id)
-    text = (
+    await message.answer(
         "Спасибо! Заявка у меня.\n\n"
         f"Имя: {info.get('name')}\nТелефон: {info.get('phone')}\n\n"
-        "Свяжусь с вами лично и расскажу про встречи."
+        "Свяжусь с тобой лично и расскажу про встречи.",
+        reply_markup=main_kb(),
     )
-    if from_callback:
-        await message.answer(text, reply_markup=main_kb())
-    else:
-        await message.answer(text, reply_markup=main_kb())
 
 
 @dp.callback_query(F.data == "cf")
@@ -374,7 +445,7 @@ async def cb_confirm(callback: types.CallbackQuery, state: FSMContext) -> None:
     slot_id = int(info.get("slot_id") or 0)
     slot = data.slot(slot_id)
     if slot is None:
-        await callback.answer("Не нашёл данные, начните заново", show_alert=True)
+        await callback.answer("Не нашёл данные, начни заново", show_alert=True)
         await state.clear()
         return
 
@@ -394,13 +465,14 @@ async def cb_confirm(callback: types.CallbackQuery, state: FSMContext) -> None:
         kind="slot",
     )
 
-    await callback.message.edit_text(
-        "Готово, вы записаны.\n\n"
+    await show(
+        callback,
+        "Готово, ты записана.\n\n"
         f"{program['title']}\n"
         f"{data.human_date(slot['date'])}, {slot['time']}\n"
         f"{slot['metro']}\n\n"
-        "Накануне напомню. Если планы изменятся — напишите мне.",
-        reply_markup=main_kb(),
+        "Накануне напомню. Если планы изменятся — напиши мне.",
+        main_kb(),
     )
     await callback.answer("Запись создана")
 
@@ -410,7 +482,6 @@ async def cb_confirm(callback: types.CallbackQuery, state: FSMContext) -> None:
 
 # ---------- уведомления ----------
 async def _notify_new_user(user: types.User, source: str) -> None:
-    """Сообщает организатору о первом заходе человека в бота."""
     if not ADMIN_ID or bot is None:
         return
     try:
@@ -427,7 +498,6 @@ async def _notify_new_user(user: types.User, source: str) -> None:
 
 
 async def _push_visit(user: types.User, source: str, is_new: bool) -> None:
-    """Отправляет отметку о заходе в лист «Заходы»."""
     if not (SHEETS_URL and SHEETS_TOKEN):
         return
     payload = {
@@ -513,7 +583,6 @@ async def cmd_admin(message: types.Message) -> None:
     if message.from_user.id != ADMIN_ID:
         return
 
-    today = db.today_iso()
     rows = db.recent(10)
     total, amount = db.stats()
     people, booked = db.visitors_stats()
@@ -527,9 +596,7 @@ async def cmd_admin(message: types.Message) -> None:
         lines.append("Последние:")
         for r in rows:
             when = f"{data.human_date(r['day'])}, {r['time']}" if r["day"] else "без даты"
-            lines.append(
-                f"{r['name']}, {r['phone']} — {r['program'] or 'заявка'} · {when}"
-            )
+            lines.append(f"{r['name']}, {r['phone']} — {r['program'] or 'заявка'} · {when}")
     else:
         lines.append("Заявок пока нет.")
 
@@ -538,7 +605,6 @@ async def cmd_admin(message: types.Message) -> None:
 
 # ---------- напоминания ----------
 async def reminder_loop() -> None:
-    """Раз в 10 минут проверяет, кому напомнить о завтрашней встрече."""
     tz = ZoneInfo(TZ)
     while True:
         try:
@@ -553,7 +619,7 @@ async def reminder_loop() -> None:
                             row["user_id"],
                             f"Напоминаю: завтра в {row['time']} — {row['program']}, "
                             f"{row['metro']}.\n\n"
-                            "Если планы изменились, напишите мне — освобожу место для другой.",
+                            "Если планы изменились, напиши мне — освобожу место для другой.",
                         )
                         db.mark_reminded(row["id"])
                     except Exception as exc:  # noqa: BLE001
@@ -570,8 +636,16 @@ async def web_server() -> None:
     async def health(_request: web.Request) -> web.Response:
         return web.Response(text="ok")
 
+    async def image(request: web.Request) -> web.StreamResponse:
+        name = request.match_info.get("name", "")
+        path = IMG_DIR / name
+        if not path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path)
+
     app.router.add_get("/", health)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/img/{name}", image)
 
     runner = web.AppRunner(app)
     await runner.setup()
