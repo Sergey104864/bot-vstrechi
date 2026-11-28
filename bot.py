@@ -165,6 +165,13 @@ def confirm_kb() -> InlineKeyboardMarkup:
     ])
 
 
+def cancel_kb() -> InlineKeyboardMarkup:
+    """Во время анкеты — только «Отмена», чтобы не путать с выбором."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Отмена", callback_data="menu")],
+    ])
+
+
 def phone_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="Отправить телефон", request_contact=True)]],
@@ -321,8 +328,8 @@ async def cb_slot(callback: types.CallbackQuery, state: FSMContext) -> None:
     program = data.PROGRAMS[slot["program"]]
     await callback.message.answer(
         f"{program['title']}\n{data.human_date(slot['date'])}, {slot['time']}, {slot['metro']}\n\n"
-        "Как тебя зовут?",
-        reply_markup=main_kb(),
+        "Напиши, как тебя зовут, одним сообщением — я запишу.",
+        reply_markup=cancel_kb(),
     )
     await callback.answer()
 
@@ -334,8 +341,8 @@ async def cb_want(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.set_state(Form.name)
     await show(
         callback,
-        "Хорошо. Напиши, как тебя зовут — и я свяжусь с тобой по поводу встреч.",
-        main_kb(),
+        "Хорошо. Напиши, как тебя зовут, одним сообщением — и я свяжусь с тобой по поводу встреч.",
+        cancel_kb(),
     )
     await callback.answer()
 
@@ -344,13 +351,16 @@ async def cb_want(callback: types.CallbackQuery, state: FSMContext) -> None:
 async def step_name(message: types.Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if len(name) < 2:
-        await message.answer("Напиши, пожалуйста, имя — хотя бы две буквы.", reply_markup=main_kb())
+        await message.answer(
+            "Напиши, пожалуйста, имя — хотя бы две буквы.", reply_markup=cancel_kb()
+        )
         return
 
     await state.update_data(name=name[:60])
     await state.set_state(Form.phone)
     await message.answer(
-        "Оставь телефон — напишу, если что-то изменится.",
+        "Оставь телефон — напишу, если что-то изменится.\n"
+        "Можно нажать кнопку ниже или вписать номер вручную.",
         reply_markup=phone_kb(),
     )
 
